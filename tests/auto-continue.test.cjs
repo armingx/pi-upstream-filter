@@ -14,9 +14,19 @@ const rateLimit = {
   errorMessage: "Your requests to gpt-6.1-sol for *** in *** have exceeded token rate limit.",
 };
 
-async function harness() {
-  const factory = await createJiti(__filename, {moduleCache: false, fsCache: false})
-    .import(path.resolve(__dirname, "../index.ts"), {default: true});
+async function harness({budget} = {}) {
+  // 预算在模块载入时读取；测试显式设置，默认为本地分支的 5。
+  const savedBudget = process.env.PI_FILTER_MAX_AUTO_CONTINUES;
+  if (budget === undefined) delete process.env.PI_FILTER_MAX_AUTO_CONTINUES;
+  else process.env.PI_FILTER_MAX_AUTO_CONTINUES = String(budget);
+  let factory;
+  try {
+    factory = await createJiti(__filename, {moduleCache: false, fsCache: false})
+      .import(path.resolve(__dirname, "../index.ts"), {default: true});
+  } finally {
+    if (savedBudget === undefined) delete process.env.PI_FILTER_MAX_AUTO_CONTINUES;
+    else process.env.PI_FILTER_MAX_AUTO_CONTINUES = savedBudget;
+  }
   const handlers = new Map();
   const sent = [];
   const notices = [];
@@ -59,7 +69,7 @@ async function harness() {
 }
 
 test("原生重试期间不发送，最终失败后提交真实的继续消息且不覆盖草稿", async () => {
-  const h = await harness();
+  const h = await harness({budget: 20});
   for (let attempt = 0; attempt < 4; attempt++) {
     await h.turn({...rateLimit});
     await h.emit({type: "agent_end", messages: [rateLimit]});
@@ -74,8 +84,8 @@ test("原生重试期间不发送，最终失败后提交真实的继续消息�
   assert.match(h.notices[0].message, /1\/20/);
 });
 
-test("同一任务最多循环二十次，第二十一轮失败明确提示耗尽", async () => {
-  const h = await harness();
+test("同一任务最多循环二十次（PI_FILTER_MAX_AUTO_CONTINUES=20），第二十一轮失败明确提示耗尽", async () => {
+  const h = await harness({budget: 20});
   for (let round = 0; round < 21; round++) {
     await h.failedRound();
     assert.equal(h.sent.length, Math.min(round + 1, 20));
@@ -86,7 +96,7 @@ test("同一任务最多循环二十次，第二十一轮失败明确提示耗�
 });
 
 test("重复结束通知不能重置正在继续的任务预算，否则会突破二十次上限", async () => {
-  const h = await harness();
+  const h = await harness({budget: 20});
   for (let round = 0; round < 21; round++) {
     await h.failedRound();
     await h.settled();
@@ -95,8 +105,23 @@ test("重复结束通知不能重置正在继续的任务预算，否则会突�
   }
 });
 
-test("继续后的成功响应重置预算；继续后立刻再失败仍累计；手动继续是新链；完成后不发送", async () => {
+test("本地默认预算为 5 次，可用 PI_FILTER_MAX_AUTO_CONTINUES=0 关闭", async () => {
   const h = await harness();
+  for (let round = 0; round < 6; round++) {
+    await h.failedRound();
+    assert.equal(h.sent.length, Math.min(round + 1, 5));
+    if (round < 5) await h.input("extension", "继续");
+  }
+  assert.match(h.notices.at(-1).message, /5.*耗尽|耗尽.*5/);
+  assert.equal(h.notices.at(-1).level, "warning");
+  const off = await harness({budget: 0});
+  await off.failedRound();
+  assert.equal(off.sent.length, 0, "预算 0 不发送继续消息");
+  assert.match(off.notices.at(-1).message, /0.*耗尽|耗尽.*0/);
+});
+
+test("继续后的成功响应重置预算；继续后立刻再失败仍累计；手动继续是新链；完成后不发送", async () => {
+  const h = await harness({budget: 20});
   await h.failedRound();
   assert.equal(h.sent.length, 1);
   await h.input("extension", "继续");
@@ -124,7 +149,7 @@ test("继续后的成功响应重置预算；继续后立刻再失败仍累计�
 });
 
 test("用户手动发送继续也是新计数链，最终完成后新任务也可自动恢复", async () => {
-  const h = await harness();
+  const h = await harness({budget: 20});
   for (let round = 0; round < 5; round++) {
     await h.failedRound();
     await h.input("extension", "继续");

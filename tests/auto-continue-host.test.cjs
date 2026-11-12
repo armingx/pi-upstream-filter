@@ -20,6 +20,7 @@ async function hostHarness(t, respond) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-filter-host-"));
   const savedDir = process.env.PI_CODING_AGENT_DIR;
   const savedDebug = process.env.PI_FILTER_DEBUG;
+  const savedBudget = process.env.PI_FILTER_MAX_AUTO_CONTINUES;
   const savedFetch = global.fetch;
   let session;
   t.after(() => {
@@ -28,12 +29,16 @@ async function hostHarness(t, respond) {
     else process.env.PI_CODING_AGENT_DIR = savedDir;
     if (savedDebug === undefined) delete process.env.PI_FILTER_DEBUG;
     else process.env.PI_FILTER_DEBUG = savedDebug;
+    if (savedBudget === undefined) delete process.env.PI_FILTER_MAX_AUTO_CONTINUES;
+    else process.env.PI_FILTER_MAX_AUTO_CONTINUES = savedBudget;
     global.fetch = savedFetch;
     assert.match(path.basename(root), /^pi-filter-host-/);
     fs.rmSync(root, {recursive: true, force: true});
   });
   process.env.PI_CODING_AGENT_DIR = path.join(root, "agent");
   process.env.PI_FILTER_DEBUG = "0";
+  // 本套件验证上游二十次预算下的完整请求数；本地默认 5 次由 auto-continue.test 覆盖。
+  process.env.PI_FILTER_MAX_AUTO_CONTINUES = "20";
   // 不读取实际凭据、不联网；只替换模型输出，保留宿主的重试与会话生命周期。
   global.fetch = () => assert.fail("离线会话验证不得联网");
   const modelRuntime = await ModelRuntime.create({
