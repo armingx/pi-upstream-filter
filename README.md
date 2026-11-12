@@ -6,6 +6,16 @@ Pi 扩展模式无需监听端口、后台进程或额外运行时依赖；Claud
 
 > 这是兼容性规避方案，不是密文解密工具，也不保证解决全部 Azure OpenAI 400 错误。删除历史内部推理状态可能影响复杂任务的连续表现。
 
+## 本地分支改动（local/magpie-sticky）
+
+这是从 `v0.4.1` 拉出的本地分支，只为让扩展在本机 magpie 网关链路上真正生效。上游行为不动，三处差异：
+
+1. **端点清单**：从“仅两个 HTTPS 域名”改为显式清单（`filter-core.cjs` 的 `DEFAULT_ENDPOINTS`）。默认增加本机 magpie 网关 `http://127.0.0.1:3425`；`PI_FILTER_ENDPOINTS`（逗号分隔）可追加。条目带 `://` 按 origin（协议+主机+端口）精确比对，不带则按 `host[:port]` 比对；仍然不做子串/伪装域名匹配，未列入的端点一律原样放行。
+2. **sticky（默认开）**：一旦本会话命中过明确的兼容性错误并完成了清理重试，**后续请求持续剥离历史推理状态**，不再每轮“先原样发、报错再恢复”。动机：本机 magpie 的 `routing=smart` 会在 Azure deployment 之间 failover，历史里旧 deployment 的 `rs_` 密文项会让后续每轮都 400（日志实证：同 key 内 `gpt-6.1-sol`(502) → `gpt-6-astra`(400)）。`/filter sticky off` 回到上游语义；`/new`、`/compact`、切模型自动复位。代价：该会话不再回放历史 reasoning。
+3. **自动“继续”预算**：默认 5 次（上游 20），可用 `PI_FILTER_MAX_AUTO_CONTINUES` 调整，`0` 关闭。
+
+`server.cjs`（Claude Code 代理模式）未做 sticky 改造，仍按请求体形态判定，行为与上游一致。
+
 ## v0.4.1
 
 自动恢复预算从 5 次提高到 20 次：Pi 扩展的 token 限流自动“继续”（`MAX_AUTO_CONTINUES`）与 Claude Code 代理的限流重放（`RATE_LIMIT_MAX_RETRIES` 默认值）同步调整。默认三次原生重试下，持续失败上限从 24 次模型请求提高到 84 次。其余行为不变。
