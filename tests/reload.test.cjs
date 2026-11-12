@@ -26,12 +26,12 @@ for (const tryNative of [true, false]) {
       // 同时覆盖 Git 在 Windows 检出时的 CRLF，以及其他环境常用的 LF。
       const currentCore = fs.readFileSync(path.join(originalDir, "filter-core.cjs"), "utf8")
         .replace(/\r?\n/g, tryNative ? "\r\n" : "\n");
-      const legacyCore = currentCore.replace(/  FILTER_HOSTS,\r?\n  matchesFilterEndpoint,\r?\n/, "");
+      const legacyCore = currentCore.replace(/  DEFAULT_ENDPOINTS,\r?\n  resolveEndpoints,\r?\n/, "");
       assert.notEqual(legacyCore, currentCore);
       fs.writeFileSync(corePath, legacyCore);
       fs.copyFileSync(path.join(originalDir, "index.ts"), path.join(root, "index.ts"));
       const oldNamespace = await import(pathToFileURL(corePath).href);
-      assert.equal(oldNamespace.FILTER_HOSTS, undefined);
+      assert.equal(oldNamespace.resolveEndpoints, undefined);
       // 模拟进程未退出，但过滤核心已从旧版更新到新版。
       fs.writeFileSync(corePath, currentCore);
       const jiti = createJiti(__filename, {moduleCache: false, fsCache: false, tryNative});
@@ -44,7 +44,8 @@ for (const tryNative of [true, false]) {
       });
       let status;
       await commands.get("filter").handler("", {ui: {notify: message => {status = message;}}});
-      assert.match(status, /agentrouter\.org, ps\.air-outer\.com/);
+      assert.match(status, /agentrouter\.org, https:\/\/ps\.air-outer\.com/);
+      assert.match(status, /http:\/\/127\.0\.0\.1:3425/);
       const payload = {
         reasoning: {effort: "high"}, include: ["reasoning.encrypted_content"],
         input: [

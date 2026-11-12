@@ -8,7 +8,9 @@ export interface FilterResult {
 }
 
 export const FILTER_HOSTS: readonly string[];
-export function matchesFilterEndpoint(baseUrl: unknown): boolean;
+export const DEFAULT_ENDPOINTS: readonly string[];
+export function resolveEndpoints(entries?: readonly unknown[], env?: string): unknown[];
+export function matchesFilterEndpoint(baseUrl: unknown, entries?: readonly unknown[]): boolean;
 
 export function looksLikeResponsesPayload(payload: unknown): boolean;
 export function looksLikeAnthropicPayload(payload: unknown): boolean;

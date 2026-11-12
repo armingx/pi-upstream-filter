@@ -26,15 +26,68 @@ const RESPONSES_ID_ITEM_TYPES = new Set([
 
 const FILTER_HOSTS = Object.freeze(["agentrouter.org", "ps.air-outer.com"]);
 
-/** 精确匹配 HTTPS 端点域名，不能用子串或供应商名称判断请求去向。 */
-function matchesFilterEndpoint(baseUrl) {
+/**
+ * 生效端点清单（本地分支）：默认沿用两个 HTTPS 域名，并加入本机 magpie 网关。
+ * 条目两种写法——带 `://` 按 origin（协议+主机+端口）精确比对；不带则按 `host[:port]` 比对。
+ * 未列入的端点一律放行原请求，与上游一致；不做子串匹配，也不能用 `host/` 绕过。
+ */
+const DEFAULT_ENDPOINTS = Object.freeze([
+  ...FILTER_HOSTS.map((host) => `https://${host}`),
+  "http://127.0.0.1:3425",
+]);
+
+function normalizeEndpointEntry(entry) {
+  if (typeof entry !== "string") return undefined;
+  const value = entry.trim();
+  if (!value) return undefined;
+  if (value.includes("://")) {
+    try {
+      const url = new URL(value);
+      if (url.protocol !== "https:" && url.protocol !== "http:") return undefined;
+      if (url.username || url.password) return undefined;
+      return { origin: url.origin.toLowerCase() };
+    } catch {
+      return undefined;
+    }
+  }
+  return { host: value.toLowerCase() };
+}
+
+/** 默认清单 + PI_FILTER_ENDPOINTS（逗号分隔）追加项；空值与非法项跳过。 */
+function resolveEndpoints(entries, env = process.env.PI_FILTER_ENDPOINTS) {
+  const list = Array.isArray(entries) ? [...entries] : [...DEFAULT_ENDPOINTS];
+  if (typeof env === "string") list.push(...env.split(","));
+  return list.filter((entry) => {
+    const normalized = normalizeEndpointEntry(entry);
+    if (!normalized) return false;
+    if (normalized.origin) return true;
+    return /^[a-z0-9.-]+(:\d+)?$/i.test(normalized.host);
+  });
+}
+
+/** 只匹配清单内的端点；http 仅对显式列出的本地网关生效（默认清单已限定端口）。 */
+function matchesFilterEndpoint(baseUrl, entries) {
   if (typeof baseUrl !== "string") return false;
+  let url;
   try {
-    const url = new URL(baseUrl);
-    return url.protocol === "https:" && FILTER_HOSTS.includes(url.hostname);
+    url = new URL(baseUrl);
   } catch {
     return false;
   }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return false;
+  const origin = url.origin.toLowerCase();
+  const host = url.host.toLowerCase();
+  const hostname = url.hostname.toLowerCase();
+  for (const raw of resolveEndpoints(entries)) {
+    const entry = normalizeEndpointEntry(raw);
+    if (!entry) continue;
+    if (entry.origin) {
+      if (entry.origin === origin) return true;
+      continue;
+    }
+    if (entry.host === host || entry.host === hostname) return true;
+  }
+  return false;
 }
 
 function isPlainObject(value) {
@@ -192,6 +245,8 @@ function filterAnthropicPayload(payload) {
 
 module.exports = {
   FILTER_HOSTS,
+  DEFAULT_ENDPOINTS,
+  resolveEndpoints,
   matchesFilterEndpoint,
   looksLikeResponsesPayload,
   looksLikeAnthropicPayload,

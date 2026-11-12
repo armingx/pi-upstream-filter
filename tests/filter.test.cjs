@@ -33,6 +33,44 @@ test("只允许用户指定的两个 HTTPS 域名，不能按 URL 子串误匹�
   ]) assert.equal(matchesFilterEndpoint(url), false, String(url));
 });
 
+test("本地分支：显式端点清单支持本地网关，PI_FILTER_ENDPOINTS 可追加", () => {
+  const {DEFAULT_ENDPOINTS, resolveEndpoints} = require("../filter-core.cjs");
+  assert.deepEqual([...DEFAULT_ENDPOINTS], [
+    "https://agentrouter.org", "https://ps.air-outer.com", "http://127.0.0.1:3425",
+  ]);
+  // magpie 网关（本机、http、带端口）命中；端口不符、路径无关。
+  for (const url of [
+    "http://127.0.0.1:3425",
+    "http://127.0.0.1:3425/v1",
+    "http://127.0.0.1:3425/v1/responses?stream=1",
+    "HTTP://127.0.0.1:3425/v1",
+  ]) assert.equal(matchesFilterEndpoint(url), true, url);
+  for (const url of [
+    "http://127.0.0.1:3425.evil.test/v1",
+    "http://127.0.0.1/v1",
+    "http://127.0.0.1:3999/v1",
+    "https://127.0.0.1:3425/v1",
+  ]) assert.equal(matchesFilterEndpoint(url), false, url);
+  // 环境变量只追加，不取消默认项；非法项跳过。
+  const saved = process.env.PI_FILTER_ENDPOINTS;
+  process.env.PI_FILTER_ENDPOINTS = " http://127.0.0.1:15721 , bogus://x, ,not a url";
+  try {
+    assert.equal(matchesFilterEndpoint("http://127.0.0.1:15721/v1"), true);
+    assert.equal(matchesFilterEndpoint("https://agentrouter.org/v1"), true);
+    assert.equal(matchesFilterEndpoint("http://127.0.0.1:3425/v1"), true);
+    assert.equal(resolveEndpoints().length, 4);
+  } finally {
+    if (saved === undefined) delete process.env.PI_FILTER_ENDPOINTS;
+    else process.env.PI_FILTER_ENDPOINTS = saved;
+  }
+  // 显式 host[:port] 条目也能用；带路径的条目按 origin 比对。
+  assert.equal(matchesFilterEndpoint("http://gw.test:8080/v1", ["http://gw.test:8080/api"]), true);
+  assert.equal(matchesFilterEndpoint("http://gw.test:8081/v1", ["http://gw.test:8080/api"]), false);
+  assert.equal(matchesFilterEndpoint("http://gw.test:8080/v1", ["gw.test:8080"]), true);
+  assert.equal(matchesFilterEndpoint("http://gw.test/v1", ["gw.test"]), true);
+  assert.equal(matchesFilterEndpoint("http://other.test/v1", ["gw.test"]), false);
+});
+
 test("清除资源绑定状态而不破坏工具配对、本轮推理和业务内容", () => {
   const payload = {
     model: "mock", store: true, stream: true,
