@@ -2,8 +2,10 @@
  * Pi 上游错误恢复扩展（pi-upstream-filter）。
  * 正常请求原样放行；明确的密文/签名/跨资源错误后只清理一次请求副本，
  * 使用 agent_before_settle + context_edit 续跑原任务，不发送用户“继续”。
- * 仅处理两个 HTTPS 白名单端点，保留本轮推理、include/store 和历史文件。
- * Token 限流自动继续独立运行，规则不变。/filter 查看统计与协议开关。
+ * 仅处理显式端点清单内的端点（默认含 agentrouter、ps.air-outer.com 与本地 magpie 网关），
+ * 保留本轮推理、include/store 和历史文件。
+ * 本地分支：responses 跨资源错误后可改为 sticky（同一会话持续剥离），避免每轮重复失败；
+ * Token 限流自动继续预算默认 5 次。/filter 查看统计、端点与开关。
  */
 
 import { createHash } from "node:crypto";
@@ -95,6 +97,7 @@ interface ExtensionApiLike {
 interface FilterConfig {
   responses: boolean;
   anthropic: boolean;
+  sticky: boolean;
 }
 
 interface Totals {
@@ -112,11 +115,16 @@ interface Totals {
   removedThinkingBlocks: number;
   warnings: number;
   errors: number;
+  stickyStrips: number;
   lastFilteredAt: string | null;
 }
 
-const DEFAULT_CONFIG: FilterConfig = { responses: true, anthropic: true };
-const MAX_AUTO_CONTINUES = 20;
+const DEFAULT_CONFIG: FilterConfig = { responses: true, anthropic: true, sticky: true };
+// 上游默认 20；本地分支降到 5，避免与 magpie 自身重试叠加后放大额度消耗。
+const MAX_AUTO_CONTINUES = (() => {
+  const raw = Number(process.env.PI_FILTER_MAX_AUTO_CONTINUES);
+  return Number.isInteger(raw) && raw >= 0 ? raw : 5;
+})();
 
 function agentDir(): string {
   const home = process.env.USERPROFILE || process.env.HOME || "";
@@ -154,6 +162,7 @@ async function loadConfig(): Promise<FilterConfig> {
     return {
       responses: parsed.responses !== false,
       anthropic: parsed.anthropic !== false,
+      sticky: parsed.sticky !== false,
     };
   } catch {
     return { ...DEFAULT_CONFIG };
@@ -181,6 +190,7 @@ function newTotals(): Totals {
     removedThinkingBlocks: 0,
     warnings: 0,
     errors: 0,
+    stickyStrips: 0,
     lastFilteredAt: null,
   };
 }
@@ -192,6 +202,7 @@ export default async function (pi: ExtensionApiLike) {
   delete require.cache[corePath];
   const {
     FILTER_HOSTS,
+    resolveEndpoints,
     matchesFilterEndpoint,
     filterAnthropicPayload,
     filterResponsesPayload,
@@ -214,6 +225,8 @@ export default async function (pi: ExtensionApiLike) {
   let candidate: { request: RequestLike; rejection: Rejection; entryId?: string } | undefined;
   let recovery: { key: string; target: FilterTarget; rejection: Rejection; contextKey: string } | undefined;
   let recoveryUsed = false;
+  // sticky：本会话（同一模型）已确认过该类型的兼容性错误，后续请求持续剥离，无需每轮再撞一次。
+  let sticky: { key: string; target: FilterTarget; rejection: Rejection } | undefined;
 
   const modelKey = (ctx: EventContextLike) => JSON.stringify([
     ctx.model?.baseUrl, ctx.model?.provider, ctx.model?.id, ctx.model?.api,
@@ -229,6 +242,7 @@ export default async function (pi: ExtensionApiLike) {
     recovery = undefined;
     recoveryUsed = false;
   };
+  const resetSticky = () => { sticky = undefined; };
   const clean = (request: RequestLike, rejection: Rejection): FilterResult =>
     request.target === "responses"
       ? filterResponsesPayload(request.payload, rejection)
@@ -236,6 +250,15 @@ export default async function (pi: ExtensionApiLike) {
   const removedCount = (result: FilterResult) =>
     (result.stats.removedReasoningItems ?? 0) + (result.stats.removedItemIds ?? 0) +
     (result.stats.removedThinkingBlocks ?? 0);
+  const accumulate = (stats: FilterResult["stats"]) => {
+    totals.warnings += stats.warnings ?? 0;
+    totals.responsesRequests += stats.responsesRequests ?? 0;
+    totals.anthropicRequests += stats.anthropicRequests ?? 0;
+    totals.removedReasoningItems += stats.removedReasoningItems ?? 0;
+    totals.removedItemIds += stats.removedItemIds ?? 0;
+    totals.removedThinkingBlocks += stats.removedThinkingBlocks ?? 0;
+    totals.lastFilteredAt = new Date().toISOString();
+  };
   const log = (action: string, data: Record<string, unknown> = {}) =>
     appendDebugLog({ ts: new Date().toISOString(), action, ...data });
   const filterError = (ctx: EventContextLike) => {
@@ -244,9 +267,9 @@ export default async function (pi: ExtensionApiLike) {
     log("filter-error");
   };
 
-  pi.on("model_select", resetRecovery);
+  pi.on("model_select", () => { resetRecovery(); resetSticky(); });
   pi.on("session_tree", resetRecovery);
-  pi.on("session_compact", resetRecovery);
+  pi.on("session_compact", () => { resetRecovery(); resetSticky(); });
   pi.on("turn_start", () => { lastRequest = undefined; candidate = undefined; });
   pi.on("after_provider_response", (event) => {
     if (lastRequest) lastRequest.status = event.status;
@@ -260,8 +283,8 @@ export default async function (pi: ExtensionApiLike) {
     expectingAutoInput = false;
   };
 
-  pi.on("session_start", () => { resetAutoContinue(); resetRecovery(); });
-  pi.on("session_shutdown", () => { resetAutoContinue(); resetRecovery(); });
+  pi.on("session_start", () => { resetAutoContinue(); resetRecovery(); resetSticky(); });
+  pi.on("session_shutdown", () => { resetAutoContinue(); resetRecovery(); resetSticky(); });
   pi.on("input", (event) => {
     resetRecovery();
     const ownContinue = expectingAutoInput && event.source === "extension" && event.text === "继续";
@@ -414,6 +437,26 @@ export default async function (pi: ExtensionApiLike) {
     const request: RequestLike = { key: modelKey(ctx), target, payload, filtered: false };
     lastRequest = request;
     totals.requests++;
+    // sticky：本会话已确认过同类错误，后续请求直接带上清理结果，不再原样发一次。
+    const stickyState = sticky;
+    if (config.sticky && stickyState && stickyState.key === request.key && stickyState.target === target) {
+      try {
+        const result = clean(request, stickyState.rejection);
+        if (removedCount(result) === 0) {
+          totals.passedRequests++;
+          log("sticky-pass", { kind: stickyState.rejection.kind });
+          return undefined;
+        }
+        accumulate(result.stats);
+        totals.stickyStrips++;
+        log("sticky-strip", { kind: stickyState.rejection.kind, ...result.stats });
+        return result.payload;
+      } catch {
+        totals.passedRequests++;
+        filterError(ctx);
+        return undefined;
+      }
+    }
     try {
       // 后加载的扩展可能加入新工作或改写既有内容；只清理相同的原任务投影。
       const projection = attempt ? ctx.sessionManager?.buildSessionProjection() : undefined;
@@ -435,12 +478,9 @@ export default async function (pi: ExtensionApiLike) {
       const s = result.stats;
       request.filtered = true;
       totals.recoveryAttempts++;
-      totals.responsesRequests += s.responsesRequests ?? 0;
-      totals.anthropicRequests += s.anthropicRequests ?? 0;
-      totals.removedReasoningItems += s.removedReasoningItems ?? 0;
-      totals.removedItemIds += s.removedItemIds ?? 0;
-      totals.removedThinkingBlocks += s.removedThinkingBlocks ?? 0;
-      totals.lastFilteredAt = new Date().toISOString();
+      accumulate(s);
+      // 清理成功发送后进入 sticky：后续轮次持续清理，不再重复失败一次。
+      if (config.sticky) sticky = { key: request.key, target, rejection: attempt.rejection };
       if (s.warnings) ctx.ui.notify("部分纯 thinking 消息无法安全清理，已保留原样。", "warning");
       log("filter", { kind: attempt.rejection.kind, ...s });
       return result.payload;
@@ -458,16 +498,18 @@ export default async function (pi: ExtensionApiLike) {
       if (parts.length >= 2) {
         const target = parts[0];
         const value = parts[1] === "on" || parts[1] === "true";
-        if ((target === "responses" || target === "anthropic") && parts[1] !== "on" && parts[1] !== "off") {
-          ctx.ui.notify("用法：/filter responses|anthropic on|off", "warning");
+        const known = target === "responses" || target === "anthropic" || target === "sticky";
+        if (known && parts[1] !== "on" && parts[1] !== "off") {
+          ctx.ui.notify("用法：/filter responses|anthropic|sticky on|off", "warning");
           return;
         }
-        if (target !== "responses" && target !== "anthropic") {
-          ctx.ui.notify("用法：/filter responses|anthropic on|off", "warning");
+        if (!known) {
+          ctx.ui.notify("用法：/filter responses|anthropic|sticky on|off", "warning");
           return;
         }
         resetRecovery();
-        config[target] = value;
+        if (target === "sticky") resetSticky();
+        config[target as keyof FilterConfig] = value;
         try {
           await saveConfig(config);
           ctx.ui.notify(`错误后恢复 ${target} = ${value ? "on" : "off"}（已保存）`, "info");
@@ -480,15 +522,18 @@ export default async function (pi: ExtensionApiLike) {
         return;
       }
       if (parts.length === 1) {
-        ctx.ui.notify("用法：/filter 查看；/filter responses|anthropic on|off 切换", "info");
+        ctx.ui.notify("用法：/filter 查看；/filter responses|anthropic|sticky on|off 切换", "info");
         return;
       }
       const lines = [
-        `域名白名单（仅 HTTPS、精确匹配）：${FILTER_HOSTS.join(", ")}`,
+        `生效端点（精确匹配，http 仅限显式列出）：${resolveEndpoints().join(", ")}`,
         `错误后恢复状态：responses=${config.responses ? "on" : "off"}  anthropic=${config.anthropic ? "on" : "off"}`,
+        `捕获后持续清理（sticky）：${config.sticky ? "on" : "off"}${sticky ? `，已生效（${sticky.rejection.kind}）` : ""}`,
+        `自动“继续”预算：${MAX_AUTO_CONTINUES} 次（PI_FILTER_MAX_AUTO_CONTINUES 可调，0 关闭）`,
         `本会话白名单启用协议请求：${totals.requests}；原样放行：${totals.passedRequests}`,
         `兼容性错误：${totals.compatibleErrors}；清理重试：${totals.recoveryAttempts}（responses=${totals.responsesRequests}, anthropic=${totals.anthropicRequests}）`,
         `  恢复成功：${totals.recoverySuccesses}  失败：${totals.recoveryFailures}  未安排/未清理：${totals.recoverySkipped}`,
+        `  sticky 持续清理请求：${totals.stickyStrips}`,
         `  删除历史 reasoning 项：${totals.removedReasoningItems}`,
         `  清理历史记录 id：${totals.removedItemIds}`,
         `  删除 thinking 块：${totals.removedThinkingBlocks}`,

@@ -8,7 +8,7 @@ const path = require("node:path");
 const piDir = process.env.PI_TEST_PACKAGE_DIR;
 const {createJiti} = piDir ? require(require.resolve("jiti", {paths: [piDir]})) : require("jiti");
 
-async function harness(t, {config, debug = false} = {}) {
+async function harness(t, {config, debug = false, baseUrl = "https://agentrouter.org/v1"} = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-filter-recovery-"));
   const savedDir = process.env.PI_CODING_AGENT_DIR;
   const savedDebug = process.env.PI_FILTER_DEBUG;
@@ -33,7 +33,7 @@ async function harness(t, {config, debug = false} = {}) {
     {sourceEntry: {id: "failure"}, messages: [{role: "assistant"}]},
   ];
   const ctx = {
-    model: {baseUrl: "https://agentrouter.org/v1", provider: "test", id: "test", api: "openai-responses"},
+    model: {baseUrl, provider: "test", id: "test", api: "openai-responses"},
     ui: {notify: (message, level) => notices.push({message, level})},
     sessionManager: {buildSessionProjection: () => ({entries: entries.filter(entry => entry.sourceEntry.id !== "failure")})},
     hasPendingMessages: () => false, isIdle: () => true,
@@ -55,11 +55,11 @@ async function harness(t, {config, debug = false} = {}) {
   const boundary = (overrides = {}, extra = {}) => emit("agent_before_settle", {
     outcome: "error", continue: false, entries: [], context: {pendingMessages: [], contextEntries: entries}, ...overrides,
   }, extra);
-  const status = async () => {await commands.get("filter").handler("", ctx); return notices.at(-1).message;};
+  const status = async (args = "") => {await commands.get("filter").handler(args, ctx); return notices.at(-1).message;};
   return {emit, request, failed, boundary, status, payload, notices, ctx, commands, root};
 }
 
-test("正常请求对象不改写；恢复限一次；成功后新的请求再次保留历史状态", async t => {
+test("正常请求原样；恢复限一次；成功后 sticky 持续清理，关闭 sticky 后恢复原样", async t => {
   const h = await harness(t, {debug: true});
   const original = JSON.stringify(h.payload);
   assert.equal(await h.request(), undefined);
@@ -73,20 +73,34 @@ test("正常请求对象不改写；恢复限一次；成功后新的请求再�
   assert.equal(result.input.length, 1);
   assert.equal(result.input[0].id, undefined);
   assert.deepEqual(result.include, h.payload.include);
-  await h.failed();
-  assert.equal(await h.boundary(), undefined, "恢复失败不再剥离");
-  assert.equal(await h.request(), undefined, "宿主后续请求仍原样放行");
+  // sticky：恢复成功后同一会话的后续请求持续清理，不再每轮先失败一次。
   await h.emit("turn_end", {message: {role: "assistant", stopReason: "stop"}});
-  assert.equal(await h.request(), undefined);
-  await h.failed();
-  assert.equal((await h.boundary()).continue, true, "成功后新的失败可恢复一次");
+  const stickyNext = await h.request();
+  assert.equal(stickyNext.input.length, 1, "sticky 后续请求仍持续清理");
+  assert.equal(stickyNext.input[0].id, undefined);
+  // 关闭 sticky 后回到上游行为：原样发送。
+  await h.status("sticky off");
+  assert.equal(await h.request(), undefined, "关闭 sticky 后原样放行");
+  await h.status("sticky on");
   assert.equal(JSON.stringify(h.payload), original);
   const status = await h.status();
-  assert.match(status, /原样放行：3/);
-  assert.match(status, /清理重试：1/);
-  assert.match(status, /失败：1/);
+  assert.match(status, /sticky 持续清理请求：1/);
+  assert.match(status, /捕获后持续清理（sticky）：on/);
   const logs = fs.readFileSync(path.join(h.root, "pi-upstream-filter.log"), "utf8");
+  assert.match(logs, /sticky-strip/);
   assert.doesNotMatch(logs, /sensitive-cipher|private-text/);
+});
+
+test("本地 magpie 网关端点同样生效，且仅限已列出端点", async t => {
+  const h = await harness(t, {baseUrl: "http://127.0.0.1:3425/v1"});
+  assert.equal(await h.request(), undefined, "首次必须原样发送");
+  await h.failed();
+  assert.equal((await h.boundary()).continue, true);
+  assert.equal((await h.request()).input.length, 1);
+  const other = await harness(t, {baseUrl: "http://127.0.0.1:3999/v1"});
+  assert.equal(await other.request(), undefined);
+  await other.failed();
+  assert.equal(await other.boundary(), undefined, "未列出的端点不安排恢复");
 });
 
 test("输入、模型/会话切换、压缩、结束与取消撤销已安排的清理，不泄漏到下个请求", async t => {

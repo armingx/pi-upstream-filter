@@ -151,10 +151,11 @@ for (const api of ["openai-responses", "anthropic-messages"]) {
     assert.equal(JSON.stringify(h.sm.getEntry(h.historyId)), original, "原始历史推理必须保留");
     await h.run("恢复后再次正常请求");
     assert.equal(h.seen.length, 4);
-    assert.equal(carriesReasoning(h.seen[3]), true, "不能永久启用剥离");
+    assert.equal(carriesReasoning(h.seen[3]), false, "sticky：恢复后同一会话持续清理");
     assert.deepEqual(h.errors, []);
     const logs = h.logs();
     assert.match(logs, /recovery-success/);
+    assert.match(logs, /sticky-strip/);
     assert.doesNotMatch(logs, /opaque-cipher|opaque-signature|原始上下文|历史回答/);
   });
 }
@@ -213,6 +214,19 @@ test("持续兼容性失败只能清理一次；无可清理内容与非白名�
       assert.deepEqual(h.errors, []);
     });
   }
+});
+
+test("真实宿主：本地 magpie 网关端点（http + 端口）同样生效，未列出端口不生效", {timeout: 15000}, async t => {
+  const h = await harness(t, {baseUrl: "http://127.0.0.1:3425/v1",
+    respond: calls => calls === 1 ? fail() : success("openai-responses", "filter-test")});
+  await h.run();
+  assert.equal(h.seen.length, 2);
+  assert.equal(carriesReasoning(h.seen[0]), true);
+  assert.equal(carriesReasoning(h.seen[1]), false);
+  assert.deepEqual(h.errors, []);
+  const other = await harness(t, {baseUrl: "http://127.0.0.1:3999/v1", respond: () => fail()});
+  await other.run();
+  assert.equal(other.seen.length, 1, "未列出的端点必须原样放行");
 });
 
 test("真实宿主无关限流/服务错误原生重试仍保留密文", {timeout: 15000}, async t => {
