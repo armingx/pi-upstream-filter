@@ -1,6 +1,6 @@
 /**
  * Pi 上游错误恢复扩展（pi-upstream-filter）。
- * 正常请求原样放行；明确的密文/签名/跨资源错误后只清理一次请求副本，
+ * 正常请求原样放行；明确的密文/签名/跨资源错误后有界清理请求副本，
  * 使用 agent_before_settle + context_edit 续跑原任务，不发送用户“继续”。
  * 仅处理显式端点清单内的端点（默认含 agentrouter、ps.air-outer.com 与本地 magpie 网关），
  * 保留本轮推理、include/store 和历史文件。
@@ -38,6 +38,8 @@ interface RequestLike {
   key: string;
   target: FilterTarget;
   payload: unknown;
+  rawPayload: unknown;
+  rejections: Rejection[];
   status?: number;
   filtered: boolean;
 }
@@ -59,6 +61,7 @@ interface ExtensionEventsLike {
   before_provider_request: { type: "before_provider_request"; payload: unknown };
   input: { source: string; text: string };
   before_agent_start: { messageType: "user" | "custom" };
+  message_start: { message: AssistantMessageLike };
   turn_start: unknown;
   after_provider_response: { status: number };
   turn_end: { message: AssistantMessageLike; messageEntryId?: string };
@@ -105,6 +108,7 @@ interface Totals {
   passedRequests: number;
   compatibleErrors: number;
   recoveryAttempts: number;
+  cleanedRequests: number;
   recoverySuccesses: number;
   recoveryFailures: number;
   recoverySkipped: number;
@@ -125,6 +129,7 @@ const MAX_AUTO_CONTINUES = (() => {
   const raw = Number(process.env.PI_FILTER_MAX_AUTO_CONTINUES);
   return Number.isInteger(raw) && raw >= 0 ? raw : 5;
 })();
+const MAX_COMPATIBILITY_RECOVERIES = 20;
 
 function agentDir(): string {
   const home = process.env.USERPROFILE || process.env.HOME || "";
@@ -180,6 +185,7 @@ function newTotals(): Totals {
     passedRequests: 0,
     compatibleErrors: 0,
     recoveryAttempts: 0,
+    cleanedRequests: 0,
     recoverySuccesses: 0,
     recoveryFailures: 0,
     recoverySkipped: 0,
@@ -223,10 +229,10 @@ export default async function (pi: ExtensionApiLike) {
   let expectingAutoInput = false;
   let lastRequest: RequestLike | undefined;
   let candidate: { request: RequestLike; rejection: Rejection; entryId?: string } | undefined;
-  let recovery: { key: string; target: FilterTarget; rejection: Rejection; contextKey: string } | undefined;
-  let recoveryUsed = false;
-  // sticky：本会话（同一模型）已确认过该类型的兼容性错误，后续请求持续剥离，无需每轮再撞一次。
-  let sticky: { key: string; target: FilterTarget; rejection: Rejection } | undefined;
+  let recovery: { key: string; target: FilterTarget; rejections: Rejection[]; contextKey: string; started: boolean } | undefined;
+  let compatibilityRecoveries = 0;
+  // sticky：同一会话、同一模型持续应用已证实的清理规则；原生重试仍优先使用恢复授权。
+  let sticky: { key: string; target: FilterTarget; rejections: Rejection[] } | undefined;
 
   const modelKey = (ctx: EventContextLike) => JSON.stringify([
     ctx.model?.baseUrl, ctx.model?.provider, ctx.model?.id, ctx.model?.api,
@@ -236,22 +242,36 @@ export default async function (pi: ExtensionApiLike) {
       const messages = entry.messages.filter((message) => message.role !== "system");
       return messages.length ? [{ id: entry.sourceEntry.id, messages }] : [];
     }))).digest("hex");
-  const resetRecovery = () => {
+  const revokeRecovery = () => {
     lastRequest = undefined;
     candidate = undefined;
     recovery = undefined;
-    recoveryUsed = false;
   };
   const resetSticky = () => { sticky = undefined; };
-  const clean = (request: RequestLike, rejection: Rejection): FilterResult =>
-    request.target === "responses"
-      ? filterResponsesPayload(request.payload, rejection)
-      : filterAnthropicPayload(request.payload);
+  const resetRecovery = () => {
+    revokeRecovery();
+    compatibilityRecoveries = 0;
+  };
+  const clean = (request: RequestLike, rejections: Rejection[]): FilterResult => {
+    let payload = request.payload;
+    const stats: FilterResult["stats"] = {};
+    // 新错误中的 input[N] 以已发送的清理结果为准，旧规则必须先应用，不能回到原始索引。
+    for (const rejection of rejections) {
+      const result = request.target === "responses"
+        ? filterResponsesPayload(payload, rejection) : filterAnthropicPayload(payload);
+      payload = result.payload;
+      for (const [key, value] of Object.entries(result.stats)) {
+        stats[key] = key === "warnings" || key.endsWith("Requests")
+          ? Math.max(stats[key] ?? 0, value) : (stats[key] ?? 0) + value;
+      }
+    }
+    return { payload, stats };
+  };
   const removedCount = (result: FilterResult) =>
     (result.stats.removedReasoningItems ?? 0) + (result.stats.removedItemIds ?? 0) +
     (result.stats.removedThinkingBlocks ?? 0);
   const accumulate = (stats: FilterResult["stats"]) => {
-    totals.warnings += stats.warnings ?? 0;
+    totals.cleanedRequests++;
     totals.responsesRequests += stats.responsesRequests ?? 0;
     totals.anthropicRequests += stats.anthropicRequests ?? 0;
     totals.removedReasoningItems += stats.removedReasoningItems ?? 0;
@@ -269,7 +289,7 @@ export default async function (pi: ExtensionApiLike) {
 
   pi.on("model_select", () => { resetRecovery(); resetSticky(); });
   pi.on("session_tree", resetRecovery);
-  pi.on("session_compact", () => { resetRecovery(); resetSticky(); });
+  pi.on("session_compact", () => { revokeRecovery(); resetSticky(); });
   pi.on("turn_start", () => { lastRequest = undefined; candidate = undefined; });
   pi.on("after_provider_response", (event) => {
     if (lastRequest) lastRequest.status = event.status;
@@ -286,18 +306,24 @@ export default async function (pi: ExtensionApiLike) {
   pi.on("session_start", () => { resetAutoContinue(); resetRecovery(); resetSticky(); });
   pi.on("session_shutdown", () => { resetAutoContinue(); resetRecovery(); resetSticky(); });
   pi.on("input", (event) => {
-    resetRecovery();
     const ownContinue = expectingAutoInput && event.source === "extension" && event.text === "继续";
-    if (!ownContinue) resetAutoContinue();
+    if (ownContinue) revokeRecovery();
+    else { resetRecovery(); resetAutoContinue(); }
     expectingAutoInput = false;
     lastAssistant = undefined;
     pendingAutoContinue = false;
   });
   pi.on("before_agent_start", (event) => {
-    resetRecovery();
+    if (afterAutoContinue && event.messageType === "user") revokeRecovery();
+    else resetRecovery();
     if (event.messageType !== "user") resetAutoContinue();
     lastAssistant = undefined;
     pendingAutoContinue = false;
+  });
+  pi.on("message_start", (event) => {
+    // 活跃会话的排队 custom 工作不会再次触发 before_agent_start；按实际开始划分新任务。
+    // user 输入已有 input 边界，不能在这里清零扩展自动“继续”的累计预算。
+    if (event.message.role === "custom") { resetRecovery(); resetAutoContinue(); }
   });
   pi.on("turn_end", (event, ctx) => {
     const request = lastRequest;
@@ -311,27 +337,36 @@ export default async function (pi: ExtensionApiLike) {
       if (request.filtered) {
         if (message.stopReason === "error" || message.stopReason === "aborted") {
           totals.recoveryFailures++;
-          ctx.ui.notify("清理重试未成功，不再为本次失败安排剥离重试。", "warning");
+          ctx.ui.notify("清理请求尚未成功；后续由宿主原生重试及兼容性恢复预算决定。", "warning");
           log("recovery-failed");
         } else {
           totals.recoverySuccesses++;
-          ctx.ui.notify("上游兼容性错误已恢复；下一次请求仍原样发送。", "info");
+          ctx.ui.notify(config.sticky && sticky
+            ? "上游兼容性错误已恢复；本会话继续应用已证实的历史清理规则。"
+            : "上游兼容性错误已恢复；下一次请求仍原样发送。", "info");
           log("recovery-success");
         }
       }
       if (message.stopReason === "error") {
-        const rejection = classifyCompatibilityError(message.errorMessage, request.payload, request.status);
-        if (rejection) {
-          totals.compatibleErrors++;
-          log("compatibility-error", { kind: rejection.kind });
-          if (!recoveryUsed) candidate = { request, rejection, entryId: event.messageEntryId };
+        if (isTerminalLimitError(message.errorMessage)) {
+          revokeRecovery();
+          log("terminal-error");
+        } else {
+          // 错误中的索引属于真正发送的副本，而不是清理前的历史输入。
+          const rejection = classifyCompatibilityError(message.errorMessage, request.payload, request.status);
+          if (rejection) {
+            totals.compatibleErrors++;
+            log("compatibility-error", { kind: rejection.kind });
+            candidate = { request, rejection, entryId: event.messageEntryId };
+          }
         }
-      } else if (message.stopReason !== "aborted") {
-        recoveryUsed = false;
       }
+    } else if (recovery) {
+      revokeRecovery();
     }
     if (event.message.role === "assistant") {
       lastAssistant = event.message;
+      if (event.message.stopReason !== "error") resetRecovery();
       // 自动继续得到成功响应说明限流已恢复：重置预算，后续新中断从头计数。
       // 若继续后立刻再次限流（无任何成功响应），预算继续累计，仍受二十次上限约束。
       if (afterAutoContinue && event.message.stopReason !== "error" && event.message.stopReason !== "aborted") {
@@ -345,14 +380,28 @@ export default async function (pi: ExtensionApiLike) {
     pendingAutoContinue = false;
     const pending = candidate;
     candidate = undefined;
-    if (pending && !recoveryUsed && event.outcome === "error" && !event.continue &&
+    // 此事件在原生重试之后；重复的未启动边界不消费已安排的恢复。
+    if (pending || recovery?.started || event.outcome !== "error" || event.continue ||
+        event.context.pendingMessages.length > 0 || ctx.hasPendingMessages() || ctx.signal?.aborted) recovery = undefined;
+    if (pending && event.outcome === "error" && !event.continue &&
         event.context.pendingMessages.length === 0 && !ctx.hasPendingMessages() &&
         !ctx.signal?.aborted && pending.request.key === modelKey(ctx) && config[pending.request.target]) {
-      recoveryUsed = true;
+      if (compatibilityRecoveries >= MAX_COMPATIBILITY_RECOVERIES) {
+        totals.recoverySkipped++;
+        ctx.ui.notify(`兼容性恢复 ${MAX_COMPATIBILITY_RECOVERIES} 次已耗尽，未安排第 ${MAX_COMPATIBILITY_RECOVERIES + 1} 次恢复。`, "warning");
+        log("recovery-exhausted");
+        return;
+      }
       try {
-        const result = clean(pending.request, pending.rejection);
+        const rejections = [...pending.request.rejections];
+        const known = rejections.some((rejection) => JSON.stringify(rejection) === JSON.stringify(pending.rejection));
+        const increment = clean(pending.request, [pending.rejection]);
+        const changed = removedCount(increment) > 0;
+        // 相同 input[N] 结构可能在旧 reasoning 删除后指向新项；有增量删除就追加顺序规则。
+        if (!known || changed) rejections.push(pending.rejection);
+        const result = clean({ ...pending.request, payload: pending.request.rawPayload }, rejections);
         totals.warnings += result.stats.warnings ?? 0;
-        if (removedCount(result) === 0) {
+        if (removedCount(result) === 0 || (!known && !changed)) {
           totals.recoverySkipped++;
           ctx.ui.notify("兼容性错误没有可安全清理的历史状态，未重试。", "warning");
           log("recovery-skipped", { kind: pending.rejection.kind });
@@ -370,11 +419,13 @@ export default async function (pi: ExtensionApiLike) {
           return;
         }
         recovery = {
-          key: pending.request.key, target: pending.request.target, rejection: pending.rejection,
-          contextKey: contextKey(entries!.filter((entry) => entry !== failed)),
+          key: pending.request.key, target: pending.request.target, rejections,
+          contextKey: contextKey(entries!.filter((entry) => entry !== failed)), started: false,
         };
-        log("recovery-scheduled", { kind: pending.rejection.kind });
-        ctx.ui.notify(`检测到 ${pending.rejection.kind}，将清理历史状态并重试原任务一次。`, "info");
+        compatibilityRecoveries++;
+        totals.recoveryAttempts++;
+        log("recovery-scheduled", { kind: pending.rejection.kind, attempt: compatibilityRecoveries });
+        ctx.ui.notify(`检测到 ${pending.rejection.kind}，将清理历史状态并续跑原任务（兼容性恢复 ${compatibilityRecoveries}/${MAX_COMPATIBILITY_RECOVERIES}）。`, "info");
         return {
           entries: [...(event.entries ?? []), {
             type: "context_edit", targetId: pending.entryId, replacement: null,
@@ -399,10 +450,11 @@ export default async function (pi: ExtensionApiLike) {
     pendingAutoContinue = true;
   });
   pi.on("agent_settled", (event, ctx) => {
-    resetRecovery();
+    revokeRecovery();
     const shouldContinue = pendingAutoContinue;
     pendingAutoContinue = false;
     if (event.aborted || ctx.signal?.aborted || !ctx.isIdle() || ctx.hasPendingMessages()) {
+      if (event.aborted || ctx.signal?.aborted) resetRecovery();
       resetAutoContinue();
       return;
     }
@@ -427,29 +479,32 @@ export default async function (pi: ExtensionApiLike) {
 
   pi.on("before_provider_request", (event, ctx) => {
     const attempt = recovery;
-    recovery = undefined;
     lastRequest = undefined;
-    if (!matchesFilterEndpoint(ctx.model?.baseUrl)) return undefined;
+    if (!matchesFilterEndpoint(ctx.model?.baseUrl)) { revokeRecovery(); return undefined; }
     const payload = event.payload;
     const target = looksLikeResponsesPayload(payload) ? "responses"
       : looksLikeAnthropicPayload(payload) ? "anthropic" : undefined;
-    if (!target || !config[target]) return undefined;
-    const request: RequestLike = { key: modelKey(ctx), target, payload, filtered: false };
+    if (!target || !config[target]) { revokeRecovery(); return undefined; }
+    const request: RequestLike = { key: modelKey(ctx), target, payload, rawPayload: payload, rejections: [], filtered: false };
     lastRequest = request;
     totals.requests++;
-    // sticky：本会话已确认过同类错误，后续请求直接带上清理结果，不再原样发一次。
+    // 已安排的恢复优先；sticky 只接管后续尚未授权恢复的请求。
     const stickyState = sticky;
-    if (config.sticky && stickyState && stickyState.key === request.key && stickyState.target === target) {
+    if (!attempt && config.sticky && stickyState && stickyState.key === request.key && stickyState.target === target) {
       try {
-        const result = clean(request, stickyState.rejection);
+        const result = clean(request, stickyState.rejections);
         if (removedCount(result) === 0) {
           totals.passedRequests++;
-          log("sticky-pass", { kind: stickyState.rejection.kind });
+          log("sticky-pass", { kinds: stickyState.rejections.map((rejection) => rejection.kind) });
           return undefined;
         }
+        request.filtered = true;
+        request.payload = result.payload;
+        request.rejections = stickyState.rejections;
+        totals.warnings += result.stats.warnings ?? 0;
         accumulate(result.stats);
         totals.stickyStrips++;
-        log("sticky-strip", { kind: stickyState.rejection.kind, ...result.stats });
+        log("sticky-strip", { kinds: stickyState.rejections.map((rejection) => rejection.kind), ...result.stats });
         return result.payload;
       } catch {
         totals.passedRequests++;
@@ -463,12 +518,18 @@ export default async function (pi: ExtensionApiLike) {
       if (!attempt || attempt.key !== request.key || attempt.target !== target || !projection ||
           attempt.contextKey !== contextKey(projection.entries) ||
           ctx.signal?.aborted || ctx.hasPendingMessages()) {
+        if (attempt) {
+          if (ctx.signal?.aborted || attempt.key !== request.key) resetRecovery();
+          else revokeRecovery();
+          lastRequest = request;
+        }
         totals.passedRequests++;
         log("pass", { target });
         return undefined;
       }
-      const result = clean(request, attempt.rejection);
+      const result = clean(request, attempt.rejections);
       if (removedCount(result) === 0) {
+        recovery = undefined;
         totals.passedRequests++;
         totals.recoverySkipped++;
         ctx.ui.notify("恢复请求已无可清理内容，原样发送，不再追加恢复。", "warning");
@@ -476,15 +537,18 @@ export default async function (pi: ExtensionApiLike) {
         return undefined;
       }
       const s = result.stats;
+      attempt.started = true;
       request.filtered = true;
-      totals.recoveryAttempts++;
+      request.payload = result.payload;
+      request.rejections = attempt.rejections;
       accumulate(s);
-      // 清理成功发送后进入 sticky：后续轮次持续清理，不再重复失败一次。
-      if (config.sticky) sticky = { key: request.key, target, rejection: attempt.rejection };
+      // 延续完整的顺序规则，避免后续请求丢失较早确认的清理策略。
+      if (config.sticky) sticky = { key: request.key, target, rejections: attempt.rejections };
       if (s.warnings) ctx.ui.notify("部分纯 thinking 消息无法安全清理，已保留原样。", "warning");
-      log("filter", { kind: attempt.rejection.kind, ...s });
+      log("filter", { kinds: attempt.rejections.map((rejection) => rejection.kind), ...s });
       return result.payload;
     } catch {
+      recovery = undefined;
       totals.passedRequests++;
       filterError(ctx);
       return undefined;
@@ -507,7 +571,7 @@ export default async function (pi: ExtensionApiLike) {
           ctx.ui.notify("用法：/filter responses|anthropic|sticky on|off", "warning");
           return;
         }
-        resetRecovery();
+        revokeRecovery();
         if (target === "sticky") resetSticky();
         config[target as keyof FilterConfig] = value;
         try {
@@ -528,11 +592,12 @@ export default async function (pi: ExtensionApiLike) {
       const lines = [
         `生效端点（精确匹配，http 仅限显式列出）：${resolveEndpoints().join(", ")}`,
         `错误后恢复状态：responses=${config.responses ? "on" : "off"}  anthropic=${config.anthropic ? "on" : "off"}`,
-        `捕获后持续清理（sticky）：${config.sticky ? "on" : "off"}${sticky ? `，已生效（${sticky.rejection.kind}）` : ""}`,
+        `捕获后持续清理（sticky）：${config.sticky ? "on" : "off"}${sticky ? `，已生效（${sticky.rejections.map((rejection) => rejection.kind).join(", ")}）` : ""}`,
         `自动“继续”预算：${MAX_AUTO_CONTINUES} 次（PI_FILTER_MAX_AUTO_CONTINUES 可调，0 关闭）`,
         `本会话白名单启用协议请求：${totals.requests}；原样放行：${totals.passedRequests}`,
-        `兼容性错误：${totals.compatibleErrors}；清理重试：${totals.recoveryAttempts}（responses=${totals.responsesRequests}, anthropic=${totals.anthropicRequests}）`,
-        `  恢复成功：${totals.recoverySuccesses}  失败：${totals.recoveryFailures}  未安排/未清理：${totals.recoverySkipped}`,
+        `兼容性错误：${totals.compatibleErrors}；逻辑恢复：${totals.recoveryAttempts}；当前任务预算：${compatibilityRecoveries}/${MAX_COMPATIBILITY_RECOVERIES}`,
+        `清理请求（含原生重试继承）：${totals.cleanedRequests}（responses=${totals.responsesRequests}, anthropic=${totals.anthropicRequests}）`,
+        `  清理响应成功：${totals.recoverySuccesses}  清理响应失败：${totals.recoveryFailures}  未安排/未清理：${totals.recoverySkipped}`,
         `  sticky 持续清理请求：${totals.stickyStrips}`,
         `  删除历史 reasoning 项：${totals.removedReasoningItems}`,
         `  清理历史记录 id：${totals.removedItemIds}`,
