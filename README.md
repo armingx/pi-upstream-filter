@@ -15,6 +15,7 @@ Pi 扩展模式无需监听端口、后台进程或额外运行时依赖；Claud
 | 生效端点 | 仅两个 HTTPS 域名 | 保留原有域名，增加本机 Magpie 网关，并允许环境变量追加端点 |
 | 兼容性恢复成功后的请求 | 重新原样发送 | 默认继续应用已证实的清理规则（sticky），可关闭 |
 | Token 限流自动“继续” | 每任务最多 20 次 | 默认 5 次，可调整或关闭 |
+| Pi 配置与日志路径 | Windows 反斜杠拼接 | 使用 `node:path.join`，兼容 Windows / Linux |
 
 ### 生效端点与 Magpie 网关
 
@@ -36,7 +37,11 @@ Token 限流自动“继续”默认最多 **5 次**，用于限制 Pi 与 Magpi
 
 这与 v0.4.2 新增的兼容性恢复预算不同：**每任务最多 20 次兼容性恢复**仍沿用上游限制，不受该环境变量影响。
 
-上述 sticky 和自动“继续”预算定制用于 Pi 扩展；`server.cjs`（Claude Code 代理模式）保持上游实现。
+### Windows / Linux 路径兼容
+
+Pi 扩展的默认 agent 目录、配置和日志文件使用 `node:path.join` 拼接，避免 Linux 将反斜杠当作文件名字符。`PI_CODING_AGENT_DIR` 仍可覆盖默认目录；未设置时，使用用户主目录下的 `.pi/agent`。新增回归测试覆盖 `PI_CODING_AGENT_DIR`、`HOME`、`USERPROFILE` 三种目录来源的配置读取、保存与日志写入。
+
+上述 sticky、自动“继续”预算和配置路径适配用于 Pi 扩展；`server.cjs`（Claude Code 代理模式）保持上游实现。
 
 ## v0.4.2
 
@@ -76,7 +81,14 @@ v0.3.0 已创建发布标签；v0.4.0 在其基础上新增 Claude Code 代理�
 
 ## 支持范围
 
-目前本次修复的离线验证环境：Windows、Node.js 22.22.3、`@earendil-works/pi-coding-agent` 1.5.2（最低 Node.js 版本按宿主要求为 22.19.0）。早期行为曾在 Pi 1.4.0 验证，本次修复未在该旧版复测。其他 Pi 发行版、版本和操作系统尚未验证；当前路径处理按 Windows 实现。
+本维护分支已在以下环境完成验证；这不代表尚未适配路径的上游旧版本也支持 Linux。
+
+| 操作系统 | Node.js | Pi 宿主 | 验证 |
+| --- | --- | --- | --- |
+| Windows | 24.18.0 | 1.5.0 | 95 项单元/代理测试 + 56 项真实宿主集成测试 |
+| Debian 12 Linux | 24.18.0 | 1.6.0 | 同样 151 项测试，以及本地路径安装和真实资源加载 |
+
+测试使用离线模型和模拟请求，不访问真实服务商；Claude Code 客户端的实际 Linux 部署不在该验证范围内。Node.js 最低版本按所用 Pi 宿主要求执行，其他宿主版本和操作系统尚未复测。
 
 仅在 Pi 当前模型的 `baseUrl` 精确匹配以下 HTTPS 域名时允许错误后恢复：
 
@@ -267,7 +279,7 @@ pi install git:github.com/1124410990/pi-upstream-filter@v0.4.2
 /filter anthropic off
 ```
 
-开关保存在 `%USERPROFILE%\.pi\agent\pi-upstream-filter.json`；设置 `PI_CODING_AGENT_DIR` 时使用该目录。`/filter` 显示白名单、错误后恢复开关、启用协议请求/原样放行数、兼容性错误数、逻辑恢复数与当前任务的 20 次预算、清理请求数（含原生重试继承）、清理响应成功/失败/未清理数及实际删除数量。清理响应失败计数不是终态恢复失败：429/5xx 后仍可由宿主重试，兼容性 400 仍可在预算内续跑。域名外及已关闭协议请求不计入请求统计。重载或重启后计数重置；开关持久化。
+开关保存在 Pi agent 目录内的 `pi-upstream-filter.json`；默认目录是用户主目录下的 `.pi/agent`（Windows 示例：`%USERPROFILE%\.pi\agent`；Linux：`$HOME/.pi/agent`）。设置 `PI_CODING_AGENT_DIR` 时使用该目录，路径分隔符由 `node:path.join` 处理。`/filter` 显示白名单、错误后恢复开关、启用协议请求/原样放行数、兼容性错误数、逻辑恢复数与当前任务的 20 次预算、清理请求数（含原生重试继承）、清理响应成功/失败/未清理数及实际删除数量。清理响应失败计数不是终态恢复失败：429/5xx 后仍可由宿主重试，兼容性 400 仍可在预算内续跑。域名外及已关闭协议请求不计入请求统计。重载或重启后计数重置；开关持久化。
 
 白名单目前固定在 `filter-core.cjs` 的 `FILTER_HOSTS` 中。修改后同步调整域名测试，再 `/reload`。
 

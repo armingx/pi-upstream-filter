@@ -10,6 +10,7 @@
 
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
+import { join } from "node:path";
 
 interface UiLike {
   notify(message: string, level?: "info" | "warning" | "error"): unknown;
@@ -135,11 +136,11 @@ function agentDir(): string {
   const home = process.env.USERPROFILE || process.env.HOME || "";
   const override = process.env.PI_CODING_AGENT_DIR;
   if (override && override.length > 0) return override;
-  return home ? `${home}\\.pi\\agent` : ".pi\\agent";
+  return home ? join(home, ".pi", "agent") : join(".pi", "agent");
 }
 
 function configPath(): string {
-  return `${agentDir()}\\pi-upstream-filter.json`;
+  return join(agentDir(), "pi-upstream-filter.json");
 }
 
 /**
@@ -149,7 +150,7 @@ function configPath(): string {
 function makeDebugLogger(fs: typeof import("node:fs")): (entry: Record<string, unknown>) => void {
   const enabled = process.env.PI_FILTER_DEBUG === "1";
   if (!enabled) return () => {};
-  const logPath = `${agentDir()}\\pi-upstream-filter.log`;
+  const logPath = join(agentDir(), "pi-upstream-filter.log");
   return (entry) => {
     try {
       fs.appendFileSync(logPath, `${JSON.stringify(entry)}\n`, "utf8");

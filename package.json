@@ -34,7 +34,7 @@
   ],
   "scripts": {
     "proxy": "node server.cjs",
-    "test": "node --test tests/filter.test.cjs tests/reload.test.cjs tests/auto-continue.test.cjs tests/recovery.test.cjs tests/proxy.test.cjs",
+    "test": "node --test tests/filter.test.cjs tests/config-path.test.cjs tests/reload.test.cjs tests/auto-continue.test.cjs tests/recovery.test.cjs tests/proxy.test.cjs",
     "test:host": "node --test tests/auto-continue-host.test.cjs tests/recovery-host.test.cjs",
     "check": "node --check filter-core.cjs && node --check server.cjs"
   }

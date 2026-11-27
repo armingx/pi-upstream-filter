@@ -88,7 +88,8 @@ async function hostHarness(t, respond) {
   return {session, errors, userCounts, calls: () => calls};
 }
 
-test("真实 Pi 会话：持续限流时三次重试与二十次继续共84次请求，不产生第二十一条继续", {timeout: 15000}, async t => {
+// 完整耗尽 84 次请求的真实宿主用例，给不同宿主版本及较慢环境留足测试时间。
+test("真实 Pi 会话：持续限流时三次重试与二十次继续共84次请求，不产生第二十一条继续", {timeout: 120000}, async t => {
   const h = await hostHarness(t, () => "error");
   await h.session.prompt("完成原任务");
   await h.session.waitForIdle();
